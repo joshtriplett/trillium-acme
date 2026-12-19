@@ -111,6 +111,16 @@ where
     }
 
     fn negotiated_alpn(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
-        self.0.as_ref()?.get_ref().0.negotiated_alpn()
+        self.0
+            .as_ref()?
+            .get_ref()
+            .1
+            .alpn_protocol()
+            .map(std::borrow::Cow::Borrowed)
+    }
+
+    fn peer_certificates(&self) -> Option<trillium_server_common::PeerCertificates> {
+        let chain = self.0.as_ref()?.get_ref().1.peer_certificates()?;
+        trillium_server_common::PeerCertificates::new(chain.iter().map(|cert| &**cert))
     }
 }
