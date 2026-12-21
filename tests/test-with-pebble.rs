@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
 use trillium_acme::rustls_acme::caches::DirCache;
-use trillium_acme::rustls_acme::futures_rustls::rustls::{self, ClientConfig, RootCertStore};
+use trillium_acme::rustls_acme::futures_rustls::rustls::server::WebPkiClientVerifier;
+use trillium_acme::rustls_acme::futures_rustls::rustls::{
+    self, ClientConfig, RootCertStore, ServerConfig,
+};
 use trillium_acme::AcmeConfig;
 
 // Retry the provided function until it returns true or 15 seconds have passed. If the latter,
@@ -38,7 +41,7 @@ fn on_drop(f: impl FnOnce() + 'static) -> OnDrop {
     OnDrop(Some(Box::new(f)))
 }
 
-fn pem_to_client_config(r: impl std::io::Read) -> anyhow::Result<ClientConfig> {
+fn pem_to_root_store(r: impl std::io::Read) -> anyhow::Result<RootCertStore> {
     use rustls_pki_types::pem::PemObject;
     let mut roots = rustls_pki_types::CertificateDer::pem_reader_iter(r)
         .collect::<Result<Vec<_>, _>>()
@@ -48,8 +51,12 @@ fn pem_to_client_config(r: impl std::io::Read) -> anyhow::Result<ClientConfig> {
 
     let mut root_store = RootCertStore::empty();
     root_store.add(root).context("root certificate")?;
+    Ok(root_store)
+}
+
+fn pem_to_client_config(r: impl std::io::Read) -> anyhow::Result<ClientConfig> {
     Ok(ClientConfig::builder()
-        .with_root_certificates(root_store)
+        .with_root_certificates(pem_to_root_store(r)?)
         .with_no_client_auth())
 }
 
@@ -162,13 +169,16 @@ fn test_with_pebble() -> anyhow::Result<()> {
     println!("Got pebble root certificate");
 
     let acme_cache_path = tempdir.path().join("acme-cache-dir");
-    let config = AcmeConfig::new(["domain.example"])
-        .contact_push("mailto:admin@example.org")
-        .client_tls_config(Arc::new(pebble_client_config))
-        .directory("https://127.0.0.1:14000/dir")
-        .cache(DirCache::new(acme_cache_path.clone()));
+    let pebble_client_config = Arc::new(pebble_client_config);
+    let acme_config = || {
+        AcmeConfig::new(["domain.example"])
+            .contact_push("mailto:admin@example.org")
+            .client_tls_config(pebble_client_config.clone())
+            .directory("https://127.0.0.1:14000/dir")
+            .cache(DirCache::new(acme_cache_path.clone()))
+    };
 
-    let (acceptor, future) = trillium_acme::new(config);
+    let (acceptor, future) = trillium_acme::new(acme_config());
 
     const HELLO: &str = "Hello TLS!";
     let server_handle = trillium_smol::config()
@@ -199,7 +209,7 @@ fn test_with_pebble() -> anyhow::Result<()> {
     .context("waiting for rustls-acme to store signed certificate in cache")?;
     println!("Certificate challenge complete");
 
-    let client_config = pem_to_client_config(std::io::Cursor::new(pebble_root))
+    let client_config = pem_to_client_config(&pebble_root[..])
         .context("creating client config for trillium-acme server")?;
     let client = trillium_client::client(trillium_rustls::RustlsConfig::new(
         client_config,
@@ -221,6 +231,84 @@ fn test_with_pebble() -> anyhow::Result<()> {
 
     assert_eq!(response, HELLO);
     println!("Got expected response from trillium-acme server");
+
+    server_handle.shut_down().block();
+
+    // Serve again with a TLS configuration that requires a client certificate. This server shares
+    // the first one's ACME cache, and listens on the port that pebble validates challenges on.
+    let client_identity = rcgen::generate_simple_self_signed(["client.example".to_string()])
+        .context("generating client certificate")?;
+    let client_certificate = client_identity.cert.der().clone();
+    let mut client_roots = RootCertStore::empty();
+    client_roots
+        .add(client_certificate.clone())
+        .context("client certificate as root")?;
+
+    let (acceptor, future) = trillium_acme::new_with_server_config(acme_config(), |resolver| {
+        let verifier = WebPkiClientVerifier::builder(Arc::new(client_roots))
+            .build()
+            .expect("client certificate verifier");
+        let mut server_config = ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_cert_resolver(resolver);
+        server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        server_config
+    });
+
+    const CLIENT_CERTIFICATE_MATCHED: &str = "client certificate matched";
+    let expected_certificate = client_certificate.clone();
+    let server_handle = trillium_smol::config()
+        .with_port(5001)
+        .with_nodelay()
+        .with_acceptor(acceptor)
+        .spawn(move |conn: trillium::Conn| {
+            let matched = conn
+                .peer_certificates()
+                .is_some_and(|chain| chain.end_entity() == &*expected_certificate);
+            async move {
+                conn.ok(if matched {
+                    CLIENT_CERTIFICATE_MATCHED
+                } else {
+                    "no matching client certificate"
+                })
+            }
+        });
+
+    let future = server_handle.swansong().interrupt(future);
+    server_handle.runtime().spawn(future);
+
+    let client_key =
+        rustls_pki_types::PrivatePkcs8KeyDer::from(client_identity.signing_key.serialize_der());
+    let client_config = ClientConfig::builder()
+        .with_root_certificates(
+            pem_to_root_store(&pebble_root[..])
+                .context("creating root store for trillium-acme server")?,
+        )
+        .with_client_auth_cert(vec![client_certificate], client_key.into())
+        .context("creating client config with a client certificate")?;
+    let client = trillium_client::client(trillium_rustls::RustlsConfig::new(
+        client_config,
+        TestTcpConnector("localhost".to_string(), 5001),
+    ));
+    retry_loop(|| {
+        smol::block_on(async {
+            // Connections fail until the server has loaded its certificate from the cache.
+            let Ok(mut conn) = client.get("https://domain.example/").into_future().await else {
+                return Ok(false);
+            };
+            let response = conn
+                .response_body()
+                .read_string()
+                .await
+                .context("response to / from trillium-acme server with client certificate")?;
+            if response != CLIENT_CERTIFICATE_MATCHED {
+                bail!("unexpected response: {response}");
+            }
+            Ok(true)
+        })
+    })
+    .context("waiting for trillium-acme server to report the client certificate")?;
+    println!("trillium-acme server saw the client certificate");
 
     server_handle.shut_down().block();
     Ok(())

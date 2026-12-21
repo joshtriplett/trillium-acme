@@ -145,14 +145,63 @@ fn new_with_alpn<EC: 'static + Debug, EA: 'static + Debug>(
     config: AcmeConfig<EC, EA>,
     alpn_protocols: Vec<Vec<u8>>,
 ) -> (Acceptor, AcmeFuture<EC, EA>) {
+    new_with_server_config(config, |resolver| {
+        let mut server_config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+        server_config.alpn_protocols = alpn_protocols;
+        server_config
+    })
+}
+
+/// Like [`new`], but with a TLS configuration of your own for regular connections.
+///
+/// `server_config` receives the ACME-managed certificate resolver and returns the
+/// [`ServerConfig`] used for every connection that is not an ACME challenge. Pass the resolver to
+/// `with_cert_resolver` so that the server presents the ACME-managed certificate. The rest of the
+/// configuration is up to you, including `alpn_protocols`: an empty list advertises nothing, so
+/// set it to `h2` and `http/1.1` to match [`new`].
+///
+/// ACME challenges are answered with a separate configuration, so they still succeed whatever
+/// this one requires of clients.
+///
+/// For example, to require a client certificate issued by a certificate authority of your own,
+/// and make it available to handlers as [`trillium::Conn::peer_certificates`]:
+///
+/// ```rust,no_run
+/// use std::sync::Arc;
+///
+/// use trillium_acme::rustls_acme::caches::DirCache;
+/// use trillium_acme::rustls_acme::futures_rustls::rustls::server::WebPkiClientVerifier;
+/// use trillium_acme::rustls_acme::futures_rustls::rustls::{RootCertStore, ServerConfig};
+/// use trillium_acme::AcmeConfig;
+///
+/// let config = AcmeConfig::new(["domain.example"])
+///     .contact_push("mailto:admin@example.org")
+///     .cache(DirCache::new("/srv/example/acme-cache-dir"));
+///
+/// // Add the certificate authorities that issue your clients' certificates.
+/// let client_roots = RootCertStore::empty();
+///
+/// let (acceptor, future) = trillium_acme::new_with_server_config(config, |resolver| {
+///     let verifier = WebPkiClientVerifier::builder(Arc::new(client_roots))
+///         .build()
+///         .expect("client certificate verifier");
+///     let mut server_config = ServerConfig::builder()
+///         .with_client_cert_verifier(verifier)
+///         .with_cert_resolver(resolver);
+///     server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+///     server_config
+/// });
+/// ```
+pub fn new_with_server_config<EC: 'static + Debug, EA: 'static + Debug>(
+    config: AcmeConfig<EC, EA>,
+    server_config: impl FnOnce(Arc<dyn ResolvesServerCert>) -> ServerConfig,
+) -> (Acceptor, AcmeFuture<EC, EA>) {
     let state = config.state();
-    let resolver = state.resolver();
+    let resolver: Arc<dyn ResolvesServerCert> = state.resolver();
     let challenge_server_config = state.challenge_rustls_config();
-    let mut default_server_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(resolver.clone());
-    default_server_config.alpn_protocols = alpn_protocols;
-    let default_server_config = Arc::new(default_server_config);
+    let default_server_config = Arc::new(server_config(resolver.clone()));
 
     (
         Acceptor {

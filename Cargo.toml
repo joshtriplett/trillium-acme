@@ -19,11 +19,12 @@ webpki-roots = ["rustls-acme/webpki-roots"]
 [dependencies]
 futures-lite = "2.6.1"
 rustls-acme = { version = "0.15.4", default-features = false }
-trillium = "1.4"
-trillium-server-common = "0.7"
+trillium = "1.6"
+trillium-server-common = "0.7.17"
 
 [dev-dependencies]
 anyhow = "1.0.104"
+rcgen = "0.14"
 rustls-pki-types = "1.15.1"
 smol = "2.0.2"
 tempfile = "3.27.0"
