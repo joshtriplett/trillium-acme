@@ -10,7 +10,16 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - uses: Swatinem/rust-cache@v2
+    - uses: actions/setup-go@v7
+      with:
+        go-version: stable
+        cache: false
+    # The test needs pebble >= 2.10 (`-dnsserver`), which is newer than the
+    # pebble packaged for any GitHub-hosted Ubuntu runner (26.04 has 2.6.0).
+    - run: |
+        go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.1
+        go install github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.10.1
+        echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
     - run: cargo fmt --all --check
-    - run: sudo apt-get install pebble
     - run: cargo test --all-targets
     - run: cargo clippy --all-targets
